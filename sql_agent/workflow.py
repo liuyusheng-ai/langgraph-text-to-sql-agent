@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy.exc import DBAPIError
 
 from .charting import build_chart_spec
-from .database import AgentDatabase, QueryTimeout, ResultTooLarge
+from .database import AgentDatabase, ResultTooLarge
 from .llm import DemoSQLGenerator, SQLGenerator
 from .safety import SQLSafetyValidator, contains_credential, require_positive_int, require_timeout
 
@@ -228,7 +228,7 @@ class TextToSQLAgent:
             # The database enforces the timeout itself where it can (SQLite); this is the outer bound.
             columns, rows, truncated = future.result(timeout=self.timeout_seconds + 1)
             return {"columns": columns, "rows": rows, "truncated": truncated, "status": "executed"}
-        except (QueryTimeout, FutureTimeout):
+        except (TimeoutError, FutureTimeout):  # two different classes before Python 3.11
             error = "查询执行超时"
             return {
                 "columns": [], "rows": [], "validation_error": error, "status": "timeout",
