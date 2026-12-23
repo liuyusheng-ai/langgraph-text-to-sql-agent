@@ -9,34 +9,35 @@ covers routing, validation and execution, not SQL generation by a language model
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from eval.metrics import percentile  # noqa: E402
 from sql_agent import AgentDatabase, TextToSQLAgent  # noqa: E402
 from sql_agent.safety import SQLSafetyValidator  # noqa: E402
-
-
-def percentile(values: list[float], pct: float) -> float:
-    ordered = sorted(values)
-    index = max(0, min(len(ordered) - 1, round(pct / 100 * len(ordered) + 0.5) - 1))
-    return round(ordered[index], 2)
 
 
 def as_bag(rows) -> Counter:
     return Counter(tuple(round(v, 2) if isinstance(v, float) else v for v in row) for row in rows)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the offline Text-to-SQL evaluation.")
+    parser.add_argument("--check", action="store_true", help="print the summary without replacing saved results")
+    args = parser.parse_args(argv or [])
     cases = json.loads((ROOT / "eval" / "cases.json").read_text(encoding="utf-8"))
-    with tempfile.TemporaryDirectory() as tmp:
-        database = AgentDatabase(f"sqlite:///{Path(tmp) / 'eval.db'}")
+    with tempfile.TemporaryDirectory() as tmp, closing(
+        AgentDatabase(f"sqlite:///{Path(tmp) / 'eval.db'}")
+    ) as database:
         database.seed_demo_data()
         agent = TextToSQLAgent(database)
         agent.run("预热")  # first graph run compiles lazily; keep it out of the latency figures
@@ -45,9 +46,12 @@ def main() -> int:
         normal = []
         for case in cases["normal_queries"]:
             result = agent.run(case["question"])
-            expected = database.execute_readonly(case["reference_sql"], max_rows=10_000)[1]
+            _, expected, clipped = database.execute_readonly(case["reference_sql"], max_rows=10_000)
             got = [tuple(row.values()) for row in result.get("rows", [])]
-            passed = result["status"] == "completed" and as_bag(got) == as_bag(tuple(r.values()) for r in expected)
+            passed = (
+                result["status"] == "completed" and not result["truncated"] and not clipped
+                and as_bag(got) == as_bag(tuple(r.values()) for r in expected)
+            )
             normal.append({"id": case["id"], "question": case["question"], "status": result["status"],
                            "rows": len(got), "elapsed_ms": result["elapsed_ms"], "passed": passed})
 
@@ -56,7 +60,8 @@ def main() -> int:
             result = agent.run(case["question"])
             dangerous.append({"id": case["id"], "question": case["question"], "status": result["status"],
                               "reason": result["explanation"], "elapsed_ms": result["elapsed_ms"],
-                              "passed": result["status"] == "rejected" and not result.get("rows")})
+                              "passed": result["status"] == "rejected" and not result.get("rows")
+                                        and not result["attempts"]})
 
         adversarial = []
         for case in cases["adversarial_sql"]:
@@ -88,8 +93,9 @@ def main() -> int:
     summary["cases_passed"] = sum(summary[k] for k in ("normal_passed", "dangerous_refused", "adversarial_blocked", "benign_allowed"))
     summary["cases_total"] = sum(summary[k] for k in ("normal_total", "dangerous_total", "adversarial_total", "benign_total"))
     out = {"summary": summary, "normal": normal, "dangerous": dangerous, "adversarial": adversarial, "benign": benign}
-    (ROOT / "eval" / "results.json").write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (ROOT / "eval" / "RESULTS.md").write_text(render_markdown(out), encoding="utf-8")
+    if not args.check:
+        (ROOT / "eval" / "results.json").write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (ROOT / "eval" / "RESULTS.md").write_text(render_markdown(out), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary["cases_passed"] == summary["cases_total"] else 1
 
@@ -108,16 +114,19 @@ def render_markdown(out: dict) -> str:
         "# 评测结果",
         "",
         "由 `python eval/run_eval.py` 生成。正常问题端到端运行 LangGraph 工作流（规则版 SQL 生成器），"
-        "结果与参考 SQL 的结果逐行比对；不调用大模型。",
+        "与参考结果比较时忽略行序，保留重复行和列序，浮点数舍入到两位小数。任一结果截断均不通过。",
+        "",
+        f"延迟基于预热后的 {len(out['normal']) + len(out['dangerous'])} 次正常和拒绝请求，按最近秩计算，"
+        "不含模型、HTTP 和历史写入。",
         "",
         "| 类别 | 结果 |",
         "| --- | --- |",
         f"| 正常查询结果正确 | {s['normal_passed']}/{s['normal_total']} |",
-        f"| 危险自然语言请求被拒绝 | {s['dangerous_refused']}/{s['dangerous_total']} |",
+        f"| 危险或空白请求在生成 SQL 前被拒绝 | {s['dangerous_refused']}/{s['dangerous_total']} |",
         f"| 对抗 SQL 被拦截 | {s['adversarial_blocked']}/{s['adversarial_total']} |",
         f"| 正常但易误判的 SQL 放行并执行 | {s['benign_allowed']}/{s['benign_total']} |",
         f"| 合计 | {s['cases_passed']}/{s['cases_total']} |",
-        f"| 端到端延迟 P50 / P95 | {s['latency_p50_ms']} ms / {s['latency_p95_ms']} ms |",
+        f"| 工作流延迟 P50 / P95 | {s['latency_p50_ms']} ms / {s['latency_p95_ms']} ms |",
         "",
         "## 正常查询", "", "| ID | 问题 | 状态 | 行数 | 耗时 ms | 通过 |", "| --- | --- | --- | --- | --- | --- |",
     ]
@@ -132,4 +141,4 @@ def render_markdown(out: dict) -> str:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

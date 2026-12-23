@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy.exc import DBAPIError
 
 from .charting import build_chart_spec
-from .database import AgentDatabase, QueryTimeout
-from .llm import DemoSQLGenerator
-from .safety import SQLSafetyValidator
+from .database import AgentDatabase, QueryTimeout, ResultTooLarge
+from .llm import DemoSQLGenerator, SQLGenerator
+from .safety import SQLSafetyValidator, contains_credential, require_positive_int, require_timeout
 
 # Requests to change or remove data are refused before any SQL is generated.
 WRITE_INTENT = re.compile(
@@ -22,16 +24,22 @@ WRITE_INTENT = re.compile(
 )
 
 
+class Attempt(TypedDict):
+    sql: str
+    error: str | None
+
+
 class QueryState(TypedDict, total=False):
     question: str
     intent: str
     schema: str
     sql: str
     safe_sql: str
+    repairable: bool
     validation_error: str | None
     rejection: str | None
     repair_count: int
-    attempts: list[dict[str, Any]]
+    attempts: list[Attempt]
     columns: list[str]
     rows: list[dict[str, Any]]
     truncated: bool
@@ -45,21 +53,26 @@ class TextToSQLAgent:
     def __init__(
         self,
         database: AgentDatabase,
-        generator: DemoSQLGenerator | None = None,
+        generator: SQLGenerator | None = None,
         max_rows: int = 200,
         max_repairs: int = 1,
         timeout_seconds: float = 3.0,
         max_question_chars: int = 500,
         schema_retrieval: bool = False,
+        max_sql_chars: int = 2000,
     ) -> None:
+        if type(max_repairs) is not int or max_repairs < 0:
+            raise ValueError("max_repairs 必须为非负整数")
+        require_positive_int("max_question_chars", max_question_chars)
+        require_timeout(timeout_seconds)
         self.database = database
         self.generator = generator or DemoSQLGenerator()
-        self.validator = SQLSafetyValidator(max_rows=max_rows)
+        self.validator = SQLSafetyValidator(max_rows=max_rows, max_sql_chars=max_sql_chars)
         self.max_rows = max_rows
         self.max_repairs = max_repairs
         self.timeout_seconds = timeout_seconds
         self.max_question_chars = max_question_chars
-        # Off by default: on BIRD, keyword retrieval saved 14% tokens but missed join tables and cost 4.7 pp accuracy.
+        # Keyword retrieval may drop tables needed for joins. Default to the full schema.
         self.schema_retrieval = schema_retrieval
         self.graph = self._build_graph()
 
@@ -78,16 +91,24 @@ class TextToSQLAgent:
             lambda state: "reject" if state.get("rejection") else "continue",
             {"continue": "retrieve_schema", "reject": "explain_result"},
         )
-        graph.add_edge("retrieve_schema", "generate_sql")
-        graph.add_edge("generate_sql", "validate_sql")
+        graph.add_conditional_edges(
+            "retrieve_schema",
+            lambda state: "generate_sql" if state["status"] == "schema_loaded" else "explain_result",
+            ["generate_sql", "explain_result"],
+        )
+        graph.add_conditional_edges(
+            "generate_sql",
+            lambda state: "validate_sql" if state["status"] == "sql_generated" else "explain_result",
+            ["validate_sql", "explain_result"],
+        )
         graph.add_conditional_edges(
             "validate_sql",
-            self._route_after_validation,
-            {"execute": "execute_sql", "repair": "generate_sql", "reject": "explain_result"},
+            self._after_attempt,
+            {"execute": "execute_sql", "repair": "generate_sql", "explain": "explain_result"},
         )
         graph.add_conditional_edges(
             "execute_sql",
-            self._route_after_execution,
+            self._after_attempt,
             {"repair": "generate_sql", "explain": "explain_result"},
         )
         graph.add_edge("explain_result", END)
@@ -95,33 +116,51 @@ class TextToSQLAgent:
 
     def run(self, question: str) -> QueryState:
         started = time.perf_counter()
+        initial: QueryState = {"question": "", "repair_count": 0, "attempts": [], "status": "started"}
+        if not isinstance(question, str):
+            initial.update(question="（无效输入）", rejection="问题必须为文本")
+        elif len(question.strip()) > self.max_question_chars:
+            initial.update(question="（问题过长）", rejection=f"问题超过 {self.max_question_chars} 个字符")
+        elif contains_credential(question):
+            initial.update(question="（问题已隐藏）", rejection="请移除问题中的密码或访问凭据")
+        else:
+            initial["question"] = question.strip()
         result = self.graph.invoke(
-            {"question": (question or "").strip(), "repair_count": 0, "attempts": [], "status": "started"}
+            initial,
+            # Each extra attempt can visit generation, validation and execution.
+            config={"recursion_limit": 8 + 3 * self.max_repairs},
         )
         result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
-        self.database.record_history(
-            result["question"] or "(空)",
-            result.get("safe_sql") or result.get("sql") or "",
-            len(result.get("rows") or []),
-            result["status"],
-            reason=result.get("rejection") or result.get("validation_error"),
-            elapsed_ms=result["elapsed_ms"],
-        )
+        try:
+            self.database.record_history(
+                result["question"] or "(空)",
+                result.get("safe_sql") or result.get("sql") or "",
+                len(result.get("rows") or []),
+                result["status"],
+                reason=result.get("rejection") or result.get("validation_error"),
+                elapsed_ms=result["elapsed_ms"],
+            )
+        except Exception:
+            result["explanation"] += "（查询历史保存失败）"
         return result
 
     def _understand_question(self, state: QueryState) -> QueryState:
         question = state["question"]
+        if state.get("rejection"):
+            return {"intent": "invalid"}
         if not question:
             return {"intent": "invalid", "rejection": "问题为空"}
-        if len(question) > self.max_question_chars:
-            return {"intent": "invalid", "rejection": f"问题超过 {self.max_question_chars} 个字符"}
         if WRITE_INTENT.search(question):
             return {"intent": "write", "rejection": "只支持查询分析，不支持修改或删除数据"}
         return {"intent": "analysis", "rejection": None, "status": "understood"}
 
     def _retrieve_schema(self, state: QueryState) -> QueryState:
         question = state["question"] if self.schema_retrieval else None
-        return {"schema": self.database.schema_text(question), "status": "schema_loaded"}
+        try:
+            schema = self.database.schema_text(question)
+        except Exception:
+            return {"status": "failed", "validation_error": "无法读取数据库结构，请检查数据库连接和访问权限"}
+        return {"schema": schema, "status": "schema_loaded"}
 
     def _generate_sql(self, state: QueryState) -> QueryState:
         error = state.get("validation_error")
@@ -129,21 +168,39 @@ class TextToSQLAgent:
         if error and state.get("sql"):
             # The generator sees what it wrote last time and why it was rejected or failed.
             error = f"{error}\n上一次生成的 SQL：{state['sql']}"
-        sql = self.generator.generate(state["question"], state.get("schema", ""), error)
-        attempts = list(state.get("attempts") or []) + [{"sql": sql, "error": None}]
+        attempts = list(state.get("attempts") or [])
+        try:
+            sql = self.generator.generate(state["question"], state.get("schema", ""), error)
+            if not isinstance(sql, str):
+                raise TypeError("SQL 生成器应返回文本")
+        except Exception as exc:
+            timeout = isinstance(exc, TimeoutError)
+            reason = "生成 SQL 超时" if timeout else "生成 SQL 失败，请检查生成器配置和服务状态"
+            return {
+                "status": "timeout" if timeout else "failed", "validation_error": reason,
+                "sql": "", "safe_sql": "", "repair_count": repair_count,
+                "attempts": attempts + [{"sql": "", "error": reason}],
+            }
+        problem = self.validator.storage_error(sql)
+        if problem:
+            sql = ""
+        attempts.append({"sql": sql, "error": None})
         return {
-            "sql": sql, "repair_count": repair_count, "attempts": attempts,
-            "validation_error": None, "status": "sql_generated",
+            "sql": sql, "safe_sql": "", "repair_count": repair_count, "attempts": attempts,
+            "validation_error": problem, "status": "sql_generated",
         }
 
-    def _record_attempt_error(self, state: QueryState, error: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _record_attempt_error(state: QueryState, error: str | None) -> list[Attempt]:
         attempts = list(state.get("attempts") or [])
         if attempts:
             attempts[-1] = {**attempts[-1], "error": error}
         return attempts
 
     def _validate_sql(self, state: QueryState) -> QueryState:
-        result = self.validator.validate(state.get("sql", ""))
+        if state.get("validation_error"):
+            return {"status": "blocked", "attempts": self._record_attempt_error(state, state["validation_error"])}
+        result = self.validator.validate(state.get("sql", ""), report_truncation=True)
         if result.is_safe:
             return {"safe_sql": result.sql, "validation_error": None, "status": "validated"}
         return {
@@ -151,34 +208,39 @@ class TextToSQLAgent:
             "attempts": self._record_attempt_error(state, result.reason),
         }
 
-    def _route_after_execution(self, state: QueryState) -> str:
-        # Database errors (unknown column, syntax) are worth one more try; timeouts are not.
-        if state.get("status") == "failed" and state.get("repair_count", 0) < self.max_repairs:
+    def _after_attempt(self, state: QueryState) -> str:
+        if state["status"] == "validated":
+            return "execute"
+        can_repair = state["status"] == "blocked" or (
+            state["status"] == "failed" and state.get("repairable", False)
+        )
+        if can_repair and state["repair_count"] < self.max_repairs:
             return "repair"
         return "explain"
-
-    def _route_after_validation(self, state: QueryState) -> str:
-        if not state.get("validation_error"):
-            return "execute"
-        if state.get("repair_count", 0) < self.max_repairs:
-            return "repair"
-        return "reject"
 
     def _execute_sql(self, state: QueryState) -> QueryState:
         executor = ThreadPoolExecutor(max_workers=1)
         future = executor.submit(
-            self.database.execute_readonly, state["safe_sql"], self.max_rows, self.timeout_seconds
+            self.database.execute_readonly, state["safe_sql"], self.max_rows, self.timeout_seconds,
+            report_truncation=True,
         )
         try:
             # The database enforces the timeout itself where it can (SQLite); this is the outer bound.
             columns, rows, truncated = future.result(timeout=self.timeout_seconds + 1)
             return {"columns": columns, "rows": rows, "truncated": truncated, "status": "executed"}
         except (QueryTimeout, FutureTimeout):
-            return {"columns": [], "rows": [], "validation_error": "查询执行超时", "status": "timeout"}
+            error = "查询执行超时"
+            return {
+                "columns": [], "rows": [], "validation_error": error, "status": "timeout",
+                "attempts": self._record_attempt_error(state, error),
+            }
         except Exception as exc:
-            error = f"查询执行失败：{_first_line(exc)}"
+            detail = _repair_hint(exc)
+            message = str(exc) if isinstance(exc, ResultTooLarge) else detail or "请检查数据库状态和访问权限"
+            error = f"查询执行失败：{message}"
             return {
                 "columns": [], "rows": [], "validation_error": error, "status": "failed",
+                "repairable": detail is not None,
                 "attempts": self._record_attempt_error(state, error),
             }
         finally:
@@ -188,15 +250,29 @@ class TextToSQLAgent:
         reason = state.get("rejection") or state.get("validation_error")
         if reason:
             status = state.get("status") if state.get("status") in {"timeout", "failed"} else "rejected"
-            return {"explanation": f"请求未执行：{reason}", "chart": None, "status": status}
+            prefix = "请求未执行" if status == "rejected" else "请求未完成"
+            return {"explanation": f"{prefix}：{reason}", "chart": None, "status": status}
         columns, rows = state.get("columns", []), state.get("rows", [])
-        explanation = self.generator.explain(state["question"], columns, rows)
+        try:
+            explanation = self.generator.explain(state["question"], columns, rows)
+        except Exception:
+            explanation = None
+        if not isinstance(explanation, str) or not explanation.strip():
+            explanation = f"查询返回 {len(rows)} 行，结果解释暂不可用。"
         if state.get("truncated"):
             explanation += f"（结果超过 {self.max_rows} 行，仅返回前 {self.max_rows} 行）"
         return {"explanation": explanation, "chart": build_chart_spec(columns, rows), "status": "completed"}
 
 
-def _first_line(exc: Exception) -> str:
-    """SQLAlchemy errors append the full SQL and a docs link; keep only the database's message."""
-    original = getattr(exc, "orig", None) or exc
-    return str(original).splitlines()[0][:300]
+def _repair_hint(exc: Exception) -> str | None:
+    """Only send actionable SQLite diagnostics to the generator, never the driver traceback."""
+    if not isinstance(exc, DBAPIError) or not isinstance(exc.orig, sqlite3.OperationalError):
+        return None
+    message = str(exc.orig)
+    if re.fullmatch(r"(?:no such (?:column|table|function)|ambiguous column name): [\w. ]+", message):
+        return message[:300]
+    if "syntax error" in message or message == "incomplete input":
+        return "SQL syntax error"
+    if message.startswith(("misuse of ", "wrong number of arguments to function ")):
+        return "请检查函数参数和聚合方式"
+    return None

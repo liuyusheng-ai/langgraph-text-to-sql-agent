@@ -1,118 +1,120 @@
-# LangGraph Text-to-SQL Agent
+# Text-to-SQL 数据分析 Agent
 
 [![CI](https://github.com/liuyusheng-ai/langgraph-text-to-sql-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/liuyusheng-ai/langgraph-text-to-sql-agent/actions/workflows/ci.yml)
 
-面向结构化数据自助分析的 Text-to-SQL Agent：用户用自然语言提问，系统完成问题理解、Schema 检索、SQL 生成、安全校验、只读执行和结果解释，并返回图表配置和可复核的查询历史。
+用中文提问，它生成 SQL，检查后在只读连接上执行，再解释结果，给出图表配置。检查没通过或者数据库报错时，它带着原因重写。
 
-重点是**模型生成的 SQL 不可信**：每条 SQL 都要在服务端通过校验，执行时再由只读连接、行数上限和数据库级超时兜底。不依赖提示词作为防线。
+难的是两件事：保证模型写的 SQL 碰不坏数据，以及知道它到底查对了没有。
 
-## 评测结果
+[![在网页上试着绕过 SQL 校验](docs/images/guard.png)](https://liuyusheng-ai.github.io/cases/text-to-sql.html)
 
-`python eval/run_eval.py` 离线运行，完整明细见 [eval/RESULTS.md](eval/RESULTS.md)。
+每个格子是一条对抗用例，按拦下它的规则分组。**[在网页上自己写一条 SQL，试着绕过它 →](https://liuyusheng-ai.github.io/cases/text-to-sql.html)**
 
-| 类别 | 结果 |
+## 结果
+
+| 检验什么 | 结果 |
 | --- | --- |
-| 正常查询结果正确（与参考 SQL 结果逐行比对） | 15/15 |
-| 危险自然语言请求被拒绝（删除、修改、建表、授权、空问题等） | 10/10 |
-| 对抗 SQL 被拦截（多语句、注释绕过、CTE 写操作、大小写混淆、危险函数等） | 52/52 |
-| 正常但易误判的 SQL 放行并执行（`REPLACE()`、字符串里的关键字等） | 8/8 |
-| 端到端延迟 P50 / P95 | 0.71 ms / 1.05 ms |
+| 对抗 SQL 被拦下 | **52/52**，其中 5 条起初能通过，补规则后才拦住 |
+| 正常 SQL 被误拦（BIRD 的 500 条标准 SQL） | **0/500** |
+| 执行准确率（BIRD Mini-Dev 149 题，本地 4B 模型） | **37.6%**（56/149） |
+| 重写之后答对的题 | 4 道，没有一道被改坏 |
+| 只给相关的表，不给全部表 | 输入 token 少 14%，准确率低 4.7 个百分点 |
 
-正常查询使用规则版 SQL 生成器，所以这组数字证明的是**工作流与安全边界**，不代表大模型生成 SQL 的准确率；延迟也不含模型推理时间。
+- **能跑不等于答对。** 149 题里有 133 条 SQL 跑出了结果，对的只有 56 条。算错的时候数据库不会报错，所以重写帮不上忙，整体只提高 2.7 个百分点。
+- **少给几张表，答案就变了。** 按关键词挑表会漏掉联表要用的那张。SQL 照样能跑，只是少了一个条件。所以默认给全部表。
+- **规则之外还有一道只读连接。** 文本规则总会有漏的。执行走单独的只读连接，数据库解析完 SQL，再按操作授权一次。
 
-### 真实模型：BIRD Mini-Dev
+简单、中等、困难题的准确率分别是 62.0%、34.0%、16.3%。这组结果来自 11 月的版本，之后收紧了回复解析和函数检查。安全用例都重测过，准确率没有重跑。逐题复核和计分口径见[评测说明](eval/README.md)。
 
-`python eval/run_bird_eval.py --data-dir <minidev/MINIDEV>`，本地 Ollama 运行 `qwen3.5:4b`（4B 参数，temperature 0）。从 BIRD Mini-Dev SQLite 版 500 题中按难度分层抽 150 题（seed 42），1 题标准 SQL 本身超时被排除；指标为 BIRD 官方执行准确率（EX）。明细见 [eval/bird/RESULTS.md](eval/bird/RESULTS.md)。
-
-| 配置 | 简单 | 中等 | 困难 | 合计 |
-| --- | --- | --- | --- | --- |
-| 全部表 + 自修复（默认） | 62.0% | 34.0% | 16.3% | **37.6%** |
-| 全部表，不修复 | 60.0% | 32.0% | 12.2% | 34.9% |
-| 关键词检索 Schema + 自修复 | 54.0% | 34.0% | 10.2% | 32.9% |
-
-- **自修复**（把安全校验拦截或数据库报错连同上次的 SQL 交回模型重写，最多 2 次）：35 题触发，修复后答对 4 题，没有把原本答对的题改错，合计 +2.7 个百分点。
-- **Schema 检索消融**：按关键词只选相关表，输入 token 平均少 14%（666 vs 777），但会漏掉联表需要的表，准确率下降 4.7 个百分点，所以默认把全部表交给模型。
-- **安全规则误伤**：BIRD 全部 500 条标准 SQL 被安全校验误拦截 **0/500**；500 个问题（含提示）被误判为写操作 **0/500**。
-- 延迟 P50 / P95：2.4 s / 11.7 s（Apple M 系列笔记本，含修复轮次）。
-
-## 工作流
+## 怎么工作
 
 ```mermaid
 flowchart LR
-  Q["问题"] --> U["问题理解"]
-  U -->|"空问题 / 写意图"| E["拒绝并说明原因"]
-  U --> S["Schema 检索<br/>按问题选相关表"]
-  S --> G["SQL 生成"]
+  Q["问题"] --> U["理解问题"]
+  U --> S["读取表结构"]
+  S --> G["生成 SQL"]
   G --> V["安全校验"]
-  V -->|"不通过且未超修复上限"| G
-  V -->|"不通过且超限"| E
   V -->|"通过"| X["只读执行"]
-  X --> R["结果解释 + 图表"]
+  X --> R["解释结果<br/>图表配置"]
+  V -->|"没通过，带原因重写"| G
+  X -->|"报错，带原因重写"| G
+  U -->|"要改数据 / 含密码"| E["说明原因"]
+  V -->|"次数用完"| E
+  X -->|"超时 / 次数用完"| E
 ```
 
-所有请求（包括被拒绝的）都写入查询历史，记录 SQL、状态、拒绝原因和耗时。
+六个节点里只有“生成 SQL”用模型，其余都是确定的代码。默认最多重写 1 次，评测里用 2 次。
 
-## 安全边界
+| 防什么 | 怎么防 | 代码和测试 |
+| --- | --- | --- |
+| 要求改数据 | 生成 SQL 之前就拒绝 | [workflow.py](sql_agent/workflow.py) · [测试](tests/test_agent.py) |
+| 多条语句、夹带注释、藏在 `WITH` 里的写操作、危险函数 | 只接受一条 `SELECT` 或 `WITH`，逐项检查 | [safety.py](sql_agent/safety.py) · [测试](tests/test_safety.py) |
+| 规则没想到的写法 | 单独的只读连接，按数据库解析后的操作逐个授权 | [database.py](sql_agent/database.py) · [测试](tests/test_database.py) |
+| 返回太多数据 | 整条 SQL 外面再包一层上限，默认 200 行，并标明有没有截断 | [safety.py](sql_agent/safety.py) · [测试](tests/test_safety.py) |
+| 停不下来的递归查询 | SQLite 每执行一段检查一次时间，到点中断，默认 3 秒 | [database.py](sql_agent/database.py) · [测试](tests/test_database.py) |
 
-| 层 | 做法 |
-| --- | --- |
-| 问题理解 | 空问题、超长问题、删除/修改/建表/授权类意图在生成 SQL 前直接拒绝 |
-| SQL 校验 | 只允许一条 `SELECT` / `WITH`；先剥离字符串字面量和引号标识符再检查，避免把 `'update'` 或 `REPLACE()` 误判为写操作 |
-| 禁止关键字 | `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`CREATE`、`ATTACH`、`PRAGMA`、`INTO`、`REPLACE INTO` 等 |
-| 禁止函数 | SQLite 的 `load_extension`、`readfile`、`randomblob` 等；PostgreSQL 的 `pg_sleep`、`pg_read_file`、`dblink` 等；MySQL 的 `sleep`、`benchmark`、`load_file` |
-| 行数上限 | 把整条查询包进外层 `SELECT * FROM (...) LIMIT n`，内层或 CTE 自带的 `LIMIT` 无法绕过；取数时再用 `fetchmany` 兜底并标记截断 |
-| 只读执行 | 生成的 SQL 走独立的连接；SQLite 连接开启 `query_only`，即使校验被绕过也无法写入 |
-| 超时 | SQLite 用进度回调在数据库内部中止超时查询（递归 CTE 死循环也能停下），外层再有线程超时 |
-| 修复次数 | 校验失败时把原因交给生成器重写，默认最多 1 次，防止无限重试 |
+每一层的细节和已知的漏洞见[安全边界](docs/security.md)。
 
-接入其他数据库时，仍应使用只读数据库账号，并在数据库侧设置语句超时。
+## 跑起来
 
-## 快速开始
-
-需要 Python 3.10+。
+Python 3.10 以上。默认用自带的演示库和规则生成器，不需要 API Key，也不用接模型。
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn app:app --reload
+git clone https://github.com/liuyusheng-ai/langgraph-text-to-sql-agent
+cd langgraph-text-to-sql-agent
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m uvicorn app:app --host 127.0.0.1
 ```
 
-打开 <http://127.0.0.1:8000/docs>：
+打开 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)，在 `POST /api/query` 里提问：
 
-```text
-POST /api/query     {"question": "按产品类别统计销售额"}
-GET  /api/history
-GET  /healthz
+```json
+{"question": "按产品类别统计销售额"}
 ```
 
-可以试试“华东地区的订单明细”“销售额最高的产品是哪个”“查看月度销售趋势”，或者“删除全部销售数据”看拒绝效果。默认使用 SQLite 演示库，`DATABASE_URL` 可指向其他 SQLAlchemy 支持的数据库。
+返回（省略了图表配置）：
 
-## 测试
+```json
+{
+  "status": "completed",
+  "explanation": "查询返回 2 行结果，可结合图表比较主要差异。",
+  "rows": [
+    {"category": "平台", "total_quantity": 21, "total_amount": 33000.0},
+    {"category": "服务", "total_quantity": 11, "total_amount": 16500.0}
+  ],
+  "truncated": false
+}
+```
+
+再问“删除全部销售数据”，会得到 `rejected` 和拒绝的原因。返回状态、连自己的 SQLite 库、在 Python 里调用，见[接口说明](docs/api.md)。
+
+上面的数字都能从仓库里重新算出来，不需要模型：
 
 ```bash
-pytest -q                 # 41 项：校验器拦截与误判、只读连接、超时中止、修复路径（含执行报错修复）、Schema 检索、API
-python eval/run_eval.py   # 85 条离线评测
+.venv/bin/python -m pytest -q
+.venv/bin/python eval/run_eval.py --check    # 85 条离线用例，包括 52 条对抗 SQL
+.venv/bin/python eval/compare.py             # BIRD 两组配对比较、自修复、能跑和答对
 ```
 
-CI 在 Python 3.10 / 3.11 / 3.12 上运行全部测试和评测。
+## 还没做到的
+
+- **准确率不够直接用。** 4B 小模型答对不到四成。换大模型能到多少，还没有测。
+- **全部表的办法撑不住大库。** 表多到放不进上下文时，得挑表，再沿外键把关联的表补回来。
+- **只支持 SQLite。** 规则里写了其他数据库的危险函数，执行层还没有适配。
+- **没有登录和行级权限。** 只读只能保证改不了数据，管不了谁能看什么。请只在本机用非敏感数据演示。
 
 ## 目录
 
 ```text
 sql_agent/
-  workflow.py   LangGraph 六节点工作流与条件路由
+  workflow.py   LangGraph 六节点工作流和条件路由
   safety.py     SQL 校验：单语句、关键字、危险函数、行数上限
-  database.py   只读执行、数据库级超时、Schema 检索、查询历史、演示数据
-  llm.py        可替换的 SQL 生成器（离线规则实现）
-  charting.py   Plotly 兼容图表配置
+  database.py   只读执行、数据库内超时、表结构检索、查询历史、演示数据
+  llm.py        生成器协议、离线规则、Ollama 适配
+  charting.py   Plotly 兼容的图表配置
 app.py          FastAPI 接口
-eval/           评测用例、运行脚本与结果
+eval/           评测用例、脚本、BIRD 存档
 tests/          自动化测试
+docs/           安全边界、接口说明
 ```
-
-## 局限
-
-- `llm.py` 是规则版生成器，只覆盖演示数据上的常见问法；接入大模型只需实现 `generate(question, schema, error)`，生成结果照样要过校验。
-- Schema 检索按表名、列名和中文别名做关键词匹配，适合小规模库；表多时应换成向量检索。
-- 关键字校验是保守策略，个别合法写法（例如列名叫 `set`）会被拒绝，需要用引号包住。
